@@ -1,0 +1,270 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Quotation to PDF</title>
+<meta name="claude:search" content="Turns photos of a handwritten quotation into an editable item table and a PDF. Upload up to two pages, check the scanned items, rates and quantities, add business details, and download. Also an estimate or bill scanner.">
+<style>
+:root{--bg:#eef1f6;--paper:#fff;--ink:#17233f;--mute:#5b6784;--line:#c5cee0;--blue:#2447b8;--warn:#fff0c2;--onblue:#fff}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#10141f;--paper:#191f2e;--ink:#e8ecf6;--mute:#9aa5bf;--line:#364058;--blue:#8aa5ff;--warn:#4d3f0e;--onblue:#10141f;color-scheme:dark}}
+:root[data-theme="dark"]{--bg:#10141f;--paper:#191f2e;--ink:#e8ecf6;--mute:#9aa5bf;--line:#364058;--blue:#8aa5ff;--warn:#4d3f0e;--onblue:#10141f;color-scheme:dark}
+:root{box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,sans-serif}
+main{max-width:760px;margin:auto;padding:16px}
+h1{font-size:1.6rem;margin:8px 0}h2{font-size:1.05rem;margin:0 0 10px}
+section{background:var(--paper);border:1px solid var(--line);border-radius:8px;padding:14px;margin:12px 0}
+input,select,button{font:inherit;color:inherit;background:var(--paper);border:1px solid var(--line);border-radius:6px;padding:8px;max-width:100%}
+button{cursor:pointer}
+.main{background:var(--blue);border-color:var(--blue);color:var(--onblue);font-weight:600;width:100%;padding:12px}
+button:disabled{opacity:.5;cursor:default}
+:focus-visible{outline:2px solid var(--blue);outline-offset:1px}
+.row{display:flex;gap:8px;flex-wrap:wrap;margin:8px 0}
+.thumb{position:relative}.thumb img{height:110px;border-radius:6px;display:block}
+.thumb button{position:absolute;top:2px;right:2px;padding:0 8px}
+.scroll{overflow-x:auto}
+table{border-collapse:collapse;width:100%;min-width:560px}
+th,td{border:1px solid var(--line);padding:0;text-align:left}th{padding:6px;font-size:.9rem}
+td input{border:0;border-radius:0;width:100%;background:transparent}
+td.warn{background:var(--warn)}
+th,tr.sub{background:rgba(70,125,235,.22)}tr.sub input{font-weight:700}
+td button{white-space:nowrap;margin:2px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:8px}
+#total{text-align:right;font-size:1.25rem;font-weight:700;margin-top:10px}
+.note{color:var(--mute);font-size:.9rem;margin:6px 0}
+</style>
+</head>
+<body>
+<main>
+<h1>Quotation to PDF</h1>
+
+<section>
+<h2>Photos of your handwritten quotation (max 2 pages)</h2>
+<input id="file" type="file" accept="image/*" multiple aria-label="Add photos">
+<div class="row" id="thumbs"></div>
+<div class="row"><label>Language <select id="lang">
+<option value="raw">Keep as written</option><option value="en">English</option><option value="hi">Hinglish</option>
+</select></label></div>
+<button class="main" id="scan" disabled>Scan photos</button>
+<p class="note" id="status" role="status"></p>
+</section>
+
+<section>
+<h2>Check and correct the items</h2>
+<div class="scroll"><table>
+<thead><tr><th style="width:46%">Item description</th><th>Qty</th><th>Rate</th><th>Value</th><th></th></tr></thead>
+<tbody id="rows"></tbody></table></div>
+<div class="row"><button id="add">Add row</button><button id="addsub">Add subtotal</button></div>
+<div id="total"></div>
+<label style="display:block;text-align:right"><input type="checkbox" id="gt"> Print grand total in PDF</label>
+<p class="note" id="check"></p>
+</section>
+
+<section>
+<h2>Business details (optional)</h2>
+<div class="grid">
+<input id="biz" placeholder="Business name" aria-label="Business name">
+<input id="bizdesc" placeholder="Business description" aria-label="Business description">
+<input id="title" placeholder="Bill heading, e.g. Quotation" aria-label="Bill heading">
+<input id="phone" type="tel" placeholder="Phone number" aria-label="Phone number">
+<input id="email" type="email" placeholder="Email" aria-label="Email">
+</div>
+</section>
+
+<button class="main" id="submit">Submit and download PDF</button>
+<p class="note" id="pdfmsg" role="status"></p>
+</main>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+<script>
+const $=id=>document.getElementById(id);
+let photos=[],rows=[],written=null,sample=null,downloads=null,busy=false;
+const use=n=>window.claude?window.claude.use(n):Promise.resolve(null);
+use('sample').then(s=>{sample=s;drawPhotos();if(!s)$('status').textContent='Scanning isn’t available in this view. You can still type items below.'});
+use('downloads').then(d=>downloads=d);
+
+const num=v=>{const n=parseFloat(String(v??'').replace(/[^0-9.\-]/g,''));return isNaN(n)?null:n};
+const money=n=>n.toLocaleString('en-IN',{maximumFractionDigits:2});
+const sum=()=>rows.reduce((t,r)=>t+(r.type==='sub'?0:num(r.value)||0),0);
+const fmt=s=>String(s).replace(/\d[\d,]*(\.\d+)?/g,(m,dec)=>Number(m.split('.')[0].replace(/,/g,'')).toLocaleString('en-IN')+(dec||''));
+const subRow=(label,written)=>({type:'sub',description:label||'Subtotal',qty:'',rate:'',value:'',written:written||''});
+
+async function shrink(file){
+  const bmp=await createImageBitmap(file);
+  const k=Math.min(1,1800/Math.max(bmp.width,bmp.height));
+  const c=document.createElement('canvas');c.width=bmp.width*k;c.height=bmp.height*k;
+  c.getContext('2d').drawImage(bmp,0,0,c.width,c.height);
+  return new Promise(r=>c.toBlob(r,'image/jpeg',.85));
+}
+$('file').onchange=async e=>{
+  const files=[...e.target.files];e.target.value='';
+  $('status').textContent=photos.length+files.length>2?'Only 2 pages are allowed. Extra photos were skipped.':'';
+  for(const f of files){
+    if(photos.length>=2)break;
+    try{const b=await shrink(f);if(photos.length<2)photos.push(b)}
+    catch{$('status').textContent='That photo couldn’t be opened. Please use a JPG or PNG.'}
+  }
+  drawPhotos();
+};
+function drawPhotos(){
+  $('thumbs').replaceChildren(...photos.map((b,i)=>{
+    const d=document.createElement('div');d.className='thumb';
+    const img=new Image();img.src=URL.createObjectURL(b);img.alt='Page '+(i+1);
+    const x=document.createElement('button');x.textContent='×';x.setAttribute('aria-label','Remove page '+(i+1));
+    x.onclick=()=>{photos.splice(i,1);drawPhotos()};
+    d.append(img,x);return d;
+  }));
+  $('scan').disabled=busy||!sample||!photos.length;
+}
+
+$('scan').onclick=async()=>{
+  const lang={raw:'Keep each description exactly as written, in the same language and script. Do not translate.',
+    en:'Translate descriptions to English.',
+    hi:'Write descriptions in Hinglish (Hindi/Marathi words in Roman letters).'}[$('lang').value];
+  busy=true;drawPhotos();$('status').textContent='Reading your handwriting…';
+  try{
+    const out=await sample.json(`The attached images are pages, in order, of one handwritten quotation. ${lang}
+Return only JSON: {"items":[{"type":"item","description":"","qty":"","rate":"","value":""}],"grandTotal":""}
+When a total or subtotal is written after a group of items (not the final grand total), add it at that same position with type "subtotal", its label in description and the written amount in value.
+Include every item line. Add extra charges (GST, transport, labour) as items with their amount in value; discounts as negative value. Skip carried-forward or brought-forward lines that only repeat an earlier amount. Copy numbers as written, even if the arithmetic is wrong. Use "" for anything missing or unreadable; never guess. grandTotal is the written final total.`,{images:photos,modelTier:'default',cache:false});
+    rows=(out.items||[]).map(r=>r.type==='subtotal'?subRow(String(r.description??''),String(r.value??'')):({description:String(r.description??''),qty:String(r.qty??''),rate:String(r.rate??''),value:String(r.value??'')}));
+    written=num(out.grandTotal);
+    $('gt').checked=written!==null;
+    $('status').textContent=rows.length?'Done. Please check every line against your paper.':'No items found. Try a clearer, well-lit photo.';
+    if(!rows.length)addRow();else drawRows();
+  }catch(e){
+    $('status').textContent=e.code==='rate_limited'?'Too many requests. Wait a little and scan again.':'The scan didn’t finish. Try again, or type the items below.';
+  }
+  busy=false;drawPhotos();
+};
+
+function drawRows(){
+  $('rows').replaceChildren(...rows.map((r,i)=>{
+    const tr=document.createElement('tr');
+    for(const k of ['description','qty','rate','value']){
+      const td=document.createElement('td'),inp=document.createElement('input');
+      inp.value=k==='description'?r[k]:fmt(r[k]);
+      if(k!=='description')inp.onchange=()=>{inp.value=r[k]=fmt(r[k])};inp.setAttribute('aria-label',k+' row '+(i+1));
+      if(k!=='description'){inp.inputMode='decimal';inp.readOnly=r.type==='sub'}
+      inp.oninput=()=>{
+        r[k]=inp.value;
+        const q=num(r.qty),p=num(r.rate);
+        if((k==='qty'||k==='rate')&&q!==null&&p!==null){r.value=String(+(q*p).toFixed(2));tr.cells[3].firstChild.value=fmt(r.value)}
+        mark(tr,r);totals();
+      };
+      td.append(inp);tr.append(td);
+    }
+    const td=document.createElement('td'),x=document.createElement('button');
+    x.textContent='×';x.setAttribute('aria-label','Delete row '+(i+1));
+    x.onclick=()=>{rows.splice(i,1);drawRows()};
+    td.append(x);
+    if(r.type==='sub')tr.className='sub';
+    else{
+      const s=document.createElement('button');s.textContent='+Sub';s.setAttribute('aria-label','Add subtotal below row '+(i+1));
+      s.onclick=()=>{rows.splice(i+1,0,subRow());drawRows()};td.append(s);
+    }
+    tr.append(td);mark(tr,r);return tr;
+  }));
+  totals();
+}
+function mark(tr,r){
+  const q=num(r.qty),p=num(r.rate),v=num(r.value);
+  tr.cells[3].className=q!==null&&p!==null&&v!==null&&Math.abs(q*p-v)>.5?'warn':'';
+}
+function totals(){
+  let part=0;
+  rows.forEach((r,i)=>{
+    if(r.type!=='sub'){part+=num(r.value)||0;return}
+    r.value=String(+part.toFixed(2));
+    const td=$('rows').rows[i].cells[3],w=num(r.written);
+    td.firstChild.value=fmt(r.value);td.className=w!==null&&Math.abs(w-part)>.5?'warn':'';
+    part=0;
+  });
+  const t=sum();$('total').textContent='Grand total: ₹'+money(t);
+  const notes=[];
+  if($('rows').querySelector('.warn'))notes.push('Highlighted values don’t match the calculation.');
+  if(written!==null&&Math.abs(written-t)>.5)notes.push('Your paper says ₹'+money(written)+'. Please check the items.');
+  $('check').textContent=notes.join(' ');
+}
+function addRow(){rows.push({description:'',qty:'',rate:'',value:''});drawRows()}
+$('add').onclick=addRow;
+$('addsub').onclick=()=>{rows.push(subRow());drawRows()};
+addRow();
+
+// Pages are drawn on canvas so Hindi, Marathi and ₹ print correctly.
+function makePdf(items){
+  const pdf=new jspdf.jsPDF({unit:'pt',format:'a4'});
+  const c=document.createElement('canvas');const S=2.5;c.width=1190*S;c.height=1684*S;
+  const g=c.getContext('2d');g.scale(S,S);let y,pages=0;
+  const text=(s,x,yy,size=24,bold=false,align='left',color='#1f2937')=>{g.font=(bold?'bold ':'')+size+'px system-ui,sans-serif';g.textAlign=align;g.fillStyle=color;g.fillText(s,x,yy)};
+  const wrap=(s,w,size=24,bold=false)=>{
+    g.font=(bold?'bold ':'')+size+'px system-ui,sans-serif';const out=[];let line='';
+    for(const part of String(s).split(/(\s+)/)){
+      for(const ch of (g.measureText(part).width>w?[...part]:[part])){
+        if(line&&g.measureText(line+ch).width>w){out.push(line.trim());line=ch.trimStart()}else line+=ch;
+      }
+    }
+    out.push(line.trim());return out;
+  };
+  const cols=[70,150,670,790,950,1120];
+  const blue='#1d3f8f';
+  const header=()=>cells(['No.','Description','Qty','Rate','Value'],true,blue,true);
+  const cells=(vals,bold,fill,isHead)=>{
+    const lines=vals.map((v,i)=>wrap(v,cols[i+1]-cols[i]-20,22,bold));
+    const h=Math.max(...lines.map(l=>l.length))*30+18;
+    if(y+h>1600){flush();start();if(!isHead)header()}
+    if(fill){g.fillStyle=fill;g.fillRect(cols[0],y,cols[5]-cols[0],h)}
+    lines.forEach((l,i)=>{
+      const right=i>1;
+      l.forEach((s,j)=>text(s,right?cols[i+1]-10:cols[i]+10,y+32+j*30,22,bold,right?'right':'left',isHead?'#fff':'#1f2937'));
+    });
+    y+=h;
+    g.beginPath();g.moveTo(cols[0],y);g.lineTo(cols[5],y);g.stroke();
+  };
+  const start=()=>{g.fillStyle='#fff';g.fillRect(0,0,c.width,c.height);g.strokeStyle='#9db3e0';g.lineWidth=2;g.strokeRect(35,35,1120,1614);g.fillStyle='#1d3f8f';g.fillRect(35,35,1120,14);g.strokeStyle='#d5dbe8';y=115};
+  const flush=()=>{if(pages++)pdf.addPage();pdf.addImage(c.toDataURL('image/jpeg',.95),'JPEG',0,0,595,842)};
+  const head=(v,size,bold,color)=>{if(!v)return;for(const l of wrap(v,1040,size,bold)){text(l,595,y,size,bold,'center',color);y+=size*1.35}};
+  start();
+  const biz=$('biz').value.trim(),phone=$('phone').value.trim(),email=$('email').value.trim();
+  head(biz.toUpperCase(),48,true,blue);
+  head($('bizdesc').value.trim(),24,false,'#5b6784');
+  for(const line of [phone&&'Mobile No.: '+phone,email&&'Email: '+email].filter(Boolean))
+    for(const part of wrap(line,1040,22)){text(part,1120,y,22,false,'right');y+=32}
+  if(biz||phone||email||$('bizdesc').value.trim()){g.fillStyle='#d5dbe8';g.fillRect(70,y-10,1050,2);y+=40}
+  head($('title').value.trim(),32,true);
+  const d=new Date(),mon='Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec'.split(' ')[d.getMonth()];
+  text('Date: '+String(d.getDate()).padStart(2,'0')+'-'+mon+'-'+String(d.getFullYear()).slice(-2),1120,y,22,false,'right');y+=25;
+  header();
+  let n=0;
+  items.forEach(r=>r.type==='sub'?cells(['',r.description,'','',fmt(r.value)],true,'#eef3ff'):cells([String(++n),r.description,fmt(r.qty),fmt(r.rate),fmt(r.value)]));
+  if($('gt').checked){
+    if(y>1500){flush();start()}
+    g.fillStyle=blue;g.fillRect(650,y+24,470,70);
+    text('Grand total',675,y+70,28,true,'left','#fff');
+    text('₹'+money(sum()),1095,y+70,32,true,'right','#fff');
+  }
+  flush();return pdf.output('blob');
+}
+
+let fixing=Promise.resolve();
+$('bizdesc').onchange=()=>{
+  const box=$('bizdesc'),before=box.value;
+  if(!sample||!before.trim())return;
+  fixing=sample('Correct only the spelling mistakes in this business description. Keep the same language, script, wording and proper names. Reply with the corrected text only.\n\n'+before,{modelTier:'quick'})
+    .then(r=>{if(box.value===before&&r.text.trim())box.value=r.text.trim()}).catch(()=>{});
+};
+$('submit').onclick=async()=>{
+  const items=rows.filter(r=>r.type==='sub'||Object.values(r).some(v=>v.trim()));
+  const msg=t=>$('pdfmsg').textContent=t;
+  if(!items.some(r=>r.type!=='sub'))return msg('Add at least one item first.');
+  if(!window.jspdf)return msg('The PDF tool didn’t load. Reload the page.');
+  if(!downloads)return msg('Downloading isn’t available in this view. Open the published page in Claude.');
+  $('submit').disabled=true;
+  try{await fixing;await downloads.save({filename:'quotation.pdf',data:makePdf(items)});msg('PDF saved.')}
+  catch{msg('The PDF wasn’t saved. Press Submit to try again.')}
+  $('submit').disabled=false;
+};
+</script>
+</body>
+</html>
